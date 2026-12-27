@@ -1,24 +1,46 @@
 # PROVA C: LoRA su tutti i livelli lineari (q,k,v,o,gate,up,down), rango 16.
 # Stessa forma della corsa v3 (max_length 1280, batch 1), su 160 esempi (~3 min). Si lancia da questa cartella.
+# Modello di partenza (Hugging Face): Llama 3.1 8B Instruct. Il modello base resta com'e': si addestra solo un adattatore sopra di esso.
 base: meta-llama/Llama-3.1-8B-Instruct
+# Tipo di addestramento: sft = supervised fine-tuning, cioe' coppie istruzione -> risposta.
 task: sft
 
+# DATI: dove sono gli esempi e come leggerli.
 data:
+  # Dataset di training (JSON Lines). Il percorso e' relativo a questa cartella, da cui si lancia 'soup train'.
   train: ./probe.jsonl
+  # Formato dei campi: instruction / input / output, come scritti da ft_gen*.py.
   format: alpaca
+  # Quota di esempi tenuta per la validazione: serve a controllare l'andamento, non per addestrare.
   val_split: 0.1
+  # Lunghezza massima di un esempio in token (gli esempi piu' lunghi verrebbero tagliati).
+  # Deve contenere schema + richiesta + query: vedi MAX_PROMPT_CHARS in ft_gen_v3.py.
   max_length: 1280
 
+# PARAMETRI DI ADDESTRAMENTO.
 training:
+  # Quante volte si ripassa tutto il dataset.
   epochs: 1
+  # Learning rate: quanto cambiano i pesi a ogni passo (2e-4 e' un valore usuale per LoRA).
   lr: 2e-4
+  # Esempi elaborati insieme sulla GPU a ogni passo: piu' alto = piu' veloce ma piu' VRAM.
   batch_size: 1
+  # Ricalcola alcune attivazioni invece di conservarle: meno VRAM, addestramento un po' piu' lento.
   gradient_checkpointing: true
+  # Opzione di Soup: streaming dei layer del modello (pensata per ridurre l'uso di VRAM).
+  # La prova senza e' in probe_nostream.yaml.
   stream_layers: true
+  # Adattatore LoRA: si addestrano poche matrici aggiuntive invece di tutti i pesi del modello.
   lora:
+    # Rango delle matrici LoRA: piu' alto = piu' capacita' e piu' parametri addestrabili.
     r: 16
+    # Fattore di scala dell'adattatore (con r 16 e alpha 32 la scala e' 2).
     alpha: 32
+    # Livelli a cui si applica LoRA, elencati: attenzione (q, k, v, o) e parte feed-forward (gate, up, down),
+    # cioe' tutti i livelli lineari del modello.
     target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  # Il modello base e' caricato in 4 bit (QLoRA): occupa meno memoria sulla GPU.
   quantization: 4bit
 
+# Cartella di uscita (adattatore e checkpoint). E' esclusa da Git: vedi .gitignore.
 output: ./output_probe_all

@@ -18,19 +18,24 @@ In entrambi i casi: per default UN solo tentativo, stessa esecuzione e stesso or
 --retry N        dopo un ERRORE_QUERY (query rifiutata dal parser) rigenera fino a N volte, accodando al prompt
                  la query sbagliata e il messaggio di errore. Si riportano sia il risultato al 1o tentativo sia quello dopo i retry.
 """
+# NOTA: questa e' la versione con --retry di ft_eval.py (il titolo qui sopra e' quello di ft_eval.py, da cui deriva).
+# VERSIONI: ft_eval.py (solo Ollama, un tentativo), ft_eval_retry.py (questo file, in piu' --retry), ft_eval_cpp.py (in piu' llama-server e Gemini).
 import argparse, collections, csv, json, os, random, re, time
 
 
+# Toglie le recinzioni di codice (```) che i modelli a volte mettono attorno alla query.
 def clean(txt):
     t = txt.strip()
     t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t).strip()
     return t
 
 
+# Normalizza una query per il confronto testuale: spazi ripetuti e ';' finale non contano.
 def norm(q):
     return re.sub(r"\s+", " ", q).strip().rstrip(";").strip()
 
 
+# Parametri: come ft_eval.py, piu' --retry (quante volte rigenerare una query rifiutata dal parser).
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -49,14 +54,17 @@ def main():
     a = ap.parse_args()
 
     import requests
+    # Esempi tenuti fuori (database mai visti in addestramento), raggruppati per famiglia.
     rows = [json.loads(l) for l in open(a.eval, encoding="utf-8")]
     by = collections.defaultdict(list)
     for r in rows:
         by[r["meta"]["family"]].append(r)
+    # Campione riproducibile: lo stesso numero di esempi per ogni famiglia, con seme fisso.
     rng = random.Random(a.seed)
     sample = [x for fam in sorted(by) for x in rng.sample(by[fam], min(a.per_family, len(by[fam])))]
     print(f"modello {a.model}: {len(rows)} esempi tenuti fuori, campione di {len(sample)} su {len(by)} famiglie")
 
+    # Caricamento dei database sintetici in MongoDB (ricreati da zero), a meno di --no-seed.
     mongo = None
     if not a.no_seed:
         from pymongo import MongoClient
@@ -70,6 +78,7 @@ def main():
         print("database sintetici caricati in MongoDB")
 
     res, tally = [], collections.defaultdict(collections.Counter)
+    # tally: esiti per famiglia dopo gli eventuali retry; tally1: esiti al primo tentativo.
     tally1 = collections.defaultdict(collections.Counter)
     for k, r in enumerate(sample, 1):
         m, ref, dbn = r["meta"], r["output"], r["meta"]["db"]
@@ -80,6 +89,8 @@ def main():
             prompt = requests.post(f"{a.backend}/api/eval/build_prompt", params={
                 "database_name": dbn, "nl_query": nl, "mode": "compact"}, timeout=120).json()["prompt"]
 
+        # Una generazione + esecuzione di un prompt: torna (query generata, esito, dettaglio, errore completo).
+        # Ogni esito e' ESATTO, DIVERSO, ERRORE_QUERY, ERRORE_MODELLO o ERRORE_BACKEND.
         def attempt(p):
             """una generazione + esecuzione; ritorna (gen, esito, dettaglio, errore_completo)"""
             gen, err = "", ""
@@ -93,6 +104,7 @@ def main():
                 return gen, "ERRORE_MODELLO", str(ex)[:150], ""
             if mongo is not None:
                 for coll in re.findall(r"SAVE AS\s+(\w+)@", gen):
+                    # Le query con SAVE AS creano collezioni: si cancellano prima dell'esecuzione, cosi' un esempio non influenza il successivo.
                     mongo[dbn].drop_collection(coll)
             try:
                 j = requests.post(f"{a.backend}/api/execute", json={"jcoql_query": gen, "database_name": dbn,
@@ -107,6 +119,7 @@ def main():
                 return gen, "ESATTO", f"{n} risultati", ""
             return gen, "DIVERSO", f"attesi {m['expected']}, ottenuti {n}", ""
 
+        # Primo tentativo; poi, se la query e' rifiutata dal parser, fino a --retry rigenerazioni con la query sbagliata e l'errore nel prompt.
         gen, esito, det, err = attempt(prompt)
         esito1, tentativi = esito, 1
         while esito == "ERRORE_QUERY" and tentativi <= a.retry:
@@ -116,6 +129,7 @@ def main():
             gen, esito, det, err = attempt(retry_prompt)
             tentativi += 1
         tally1[m["family"]][esito1] += 1
+        # 'identica' = query uguale al riferimento a meno di spazi: metrica piu' severa dell'esecuzione.
         same = norm(gen) == norm(ref)
         tally[m["family"]][esito] += 1
         tally[m["family"]]["identica"] += same
@@ -123,10 +137,12 @@ def main():
                         richiesta=m.get("nl_variant", m["nl"]), generata=gen, riferimento=ref, secondi=round(time.time() - t0, 1)))
         print(f"[{k}/{len(sample)}] {m['family']:16} {esito:14} {'=' if same else ' '} {det[:60]}")
 
+    # Nome del CSV di uscita, se non indicato con --out.
     suffix = ("" if a.prompt == "tuned" else f"_{a.prompt}") + (f"_retry{a.retry}" if a.retry else "")
     out = a.out or f"eval_{re.sub(r'[^A-Za-z0-9]+', '_', a.model)}{suffix}.csv"
     with open(out, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=list(res[0].keys())); w.writeheader(); w.writerows(res)
+    # Riepilogo per famiglia: esatti per esecuzione / query identiche al riferimento / totale.
     tot = collections.Counter()
     print(f"\nRIEPILOGO {a.model}  (esatti per esecuzione / query identica al riferimento / totale)")
     for fam, c in sorted(tally.items()):

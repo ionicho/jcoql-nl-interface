@@ -11,26 +11,49 @@ Come funziona
      e i dati dei database, per la verifica per esecuzione.
 Uso:
     python ft_gen.py --dbs 40 --per-db 25 --seed 1 --out out --backend-dir <progetto>/backend/database
+
+PERCHE' DATI SINTETICI: i database sono inventati (hotel, ordini, pazienti, ...) e cambiano a ogni generazione,
+in inglese o in italiano. Cosi' il modello non puo' imparare a memoria uno schema: deve leggere lo schema
+scritto nel prompt e usarne i nomi. I database 'heldout' (tenuti fuori) non entrano mai nel training e servono
+a misurare il comportamento su schemi mai visti.
+
+QUESTO FILE E' ANCHE UNA LIBRERIA: ft_gen_v3.py e ft_gen_v4.py ne importano i generatori. Per questo le versioni
+nuove si aggiungono "in coda" e con un altro generatore casuale: i dati delle versioni precedenti restano identici
+e le valutazioni di versioni diverse sono confrontabili.
+
+MAPPA DEL FILE (nell'ordine):
+  schemi e dati          _gen_value, _gen_field, make_database, discover
+  condizioni             leaf_fields, make_cond (testo della condizione J-CO-QL+, frase italiana, funzione Python)
+  filtri, array, join    gen_filter_example, gen_array_example, gen_join_example, gen_example
+  group, insiemi, proiez gen_group_example, gen_setop_example, gen_project_example, gen_extra_example
+  esempi mirati (v2)     gen_join_example2, gen_null_example, gen_focus_example
+  main                   ciclo di generazione e scrittura dei file
 """
 import argparse, json, os, random, re, sys, unicodedata
 from collections import defaultdict
 
+# Cartella di questo script: vocabolario e import locali si cercano li'.
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ft_prompt import build_tuned_prompt
 
+# Vocabolario di base: domini (es. hotel, ordini) ognuno con entita' e campi, in italiano e in inglese.
 VOCAB = json.load(open(os.path.join(HERE, "ft_vocab.json"), encoding="utf-8"))["domains"]
+# Vocabolario esteso (facoltativo), prodotto da ft_vocab_expand.py con Gemini: aggiunge altri domini.
 _EXTRA = os.path.join(HERE, "ft_vocab_extra.json")      # generato da ft_vocab_expand.py (Gemini), opzionale
 if os.path.exists(_EXTRA):
     VOCAB.update(json.load(open(_EXTRA, encoding="utf-8"))["domains"])
 
 
+# Trasforma un testo in un nome tecnico: senza accenti, minuscolo, con '_' al posto di spazi e simboli.
 def slug(s: str) -> str:
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
 
 
 # ----------------------------------------------------------------------------- schemi e dati
+# Genera un valore per un tipo di campo semplice: 'num' (intero o decimale in un intervallo), 'enum'/'text'
+# (uno tra i valori ammessi), 'null' (campo che a volte manca: 35% di valori nulli), 'bool'.
 def _gen_value(rng, kind, extra):
     if kind == "num":
         lo, hi, t = extra
@@ -44,6 +67,8 @@ def _gen_value(rng, kind, extra):
     raise ValueError(kind)
 
 
+# Applica lo stile (inglese o italiano) alla specifica di un campo: in inglese si tiene il nome del vocabolario,
+# in italiano si usa il nome italiano senza accenti. Per gli oggetti annidati lo si fa anche per i sotto-campi.
 def _style_field(f, style):
     name, it, kind, extra = f
     if kind in ("obj", "arr_obj"):
@@ -51,6 +76,8 @@ def _style_field(f, style):
     return (name if style == "en" else slug(it)), it, kind, extra
 
 
+# Genera il valore di un campo secondo la sua specifica: oggetto annidato, array di oggetti, array di valori,
+# riferimento (_id di un'altra collezione), array di riferimenti con quantita', oppure un valore semplice.
 def _gen_field(rng, spec, ids):
     n, it, kind, extra = spec
     if kind == "obj":
@@ -67,6 +94,8 @@ def _gen_field(rng, spec, ids):
     return _gen_value(rng, kind, extra)
 
 
+# Crea un database sintetico completo: sceglie 1-2 domini, 2-4 entita' (collezioni), i loro campi, alcune relazioni
+# tra collezioni e infine i documenti (25-40 per collezione). 'null_rate' = quota di campi testuali resi 'nullable'.
 def make_database(rng, idx, style, null_rate=0.25):
     """Ritorna dict {name, style, collections:{nome: {entity_it, entity_en, specs, docs}}}."""
     domains = rng.sample(list(VOCAB), k=rng.choice([1, 2]))
@@ -76,6 +105,7 @@ def make_database(rng, idx, style, null_rate=0.25):
     rng.shuffle(ents)
     ents = ents[:rng.choice([2, 3, 4])]
     plan = {}
+    # Per ogni entita': nome della collezione, campi (alcuni tolti a caso per variare gli schemi), numero di documenti.
     for e in ents:
         cname = e["plural_en"] if style == "en" else slug(e["it"])
         if cname in plan:
@@ -89,6 +119,7 @@ def make_database(rng, idx, style, null_rate=0.25):
                  for n, it, k, ex in specs]
         plan[cname] = {"entity_it": e["it"], "entity_en": e["en"], "specs": specs,
                        "n": rng.randint(25, 40), "prefix": slug(e["en"])[:4]}
+    # Gli _id di ogni collezione sono decisi prima dei documenti: servono ai riferimenti (FK) tra collezioni.
     ids = {c: [f"{p['prefix']}_{i:03d}" for i in range(1, p["n"] + 1)] for c, p in plan.items()}
     # relazioni tra collezioni: al massimo UNA per coppia (cosi' "collega A e B" non e' ambiguo)
     names = list(plan)
@@ -108,6 +139,7 @@ def make_database(rng, idx, style, null_rate=0.25):
                     qtysub = "quantity" if style == "en" else "quantita"
                     arrn = "items" if style == "en" else "righe"
                     plan[a]["specs"].append((arrn, "elementi", "arr_ref", (b, refsub, qtysub)))
+    # Genera i documenti: ogni documento ha l'_id e un valore per ogni campo.
     colls = {}
     for cname, p in plan.items():
         docs = []
@@ -120,6 +152,8 @@ def make_database(rng, idx, style, null_rate=0.25):
     return {"name": f"ft_{style}_{idx:03d}", "style": style, "collections": colls}
 
 
+# Schema nello stesso formato del sistema vero. Il discoverer viene creato una volta sola (senza collegarsi a MongoDB)
+# e caricato dalla cartella del backend, cosi' il prompt di training e' identico a quello usato nell'applicazione.
 _DISC = None
 def discover(docs, backend_dir):
     """Schema nello stesso formato di MongoSchemaDiscoverer.discover_collection_schema (senza MongoDB)."""
@@ -128,6 +162,7 @@ def discover(docs, backend_dir):
         sys.path.insert(0, backend_dir)
         from schema_discovery import MongoSchemaDiscoverer
         _DISC = MongoSchemaDiscoverer.__new__(MongoSchemaDiscoverer)
+    # Raccoglie, per ogni percorso di campo, i tipi, quante volte compare e alcuni esempi; si guardano al massimo 100 documenti.
     info = defaultdict(lambda: {"types": set(), "count": 0, "examples": []})
     sample = docs[:100]
     for doc in sample:
@@ -138,6 +173,7 @@ def discover(docs, backend_dir):
 
 
 # ----------------------------------------------------------------------------- condizioni
+# Campi 'foglia' di una collezione: quelli su cui si puo' scrivere una condizione (semplici o dentro un oggetto annidato).
 def leaf_fields(coll):
     """Campi 'foglia' usabili in un filtro: (percorso, etichetta_it, tipo, extra)."""
     out = []
@@ -150,12 +186,14 @@ def leaf_fields(coll):
     return out
 
 
+# Legge un campo anche annidato, con il punto (es. 'indirizzo.citta'); None se manca.
 def get_path(doc, path):
     for p in path.split("."):
         doc = doc.get(p) if isinstance(doc, dict) else None
     return doc
 
 
+# Scrive un valore come lo vuole J-CO-QL+: TRUE/FALSE, testo tra apici, numero come e'.
 def lit(v):
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
@@ -164,16 +202,22 @@ def lit(v):
     return repr(v)
 
 
+# Frasi italiane per gli operatori di confronto e funzioni Python equivalenti: servono a calcolare in Python
+# il risultato atteso (quanti documenti soddisfano la condizione).
 OPS_NL = {">": "maggiore di", ">=": "di almeno", "<": "inferiore a", "<=": "non superiore a",
           "=": "uguale a", "!=": "diverso da"}
 PY = {">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "<": lambda a, b: a < b,
       "<=": lambda a, b: a <= b, "=": lambda a, b: a == b, "!=": lambda a, b: a != b}
 
 
+# Crea UNA condizione casuale su un campo, con i suoi tre volti: 'q' = testo della condizione per la query,
+# 'nl' = (prefisso, corpo) della frase italiana, 'f' = funzione Python che dice se un documento la soddisfa.
+# Le tre cose nascono insieme, quindi richiesta, query e risultato atteso sono coerenti per costruzione.
 def make_cond(rng, coll, field, allow_not=False):
     """Una condizione: dict(q=testo JCoQL+, nl=(prefisso, corpo), f=funzione di valutazione, neg=bool)."""
     path, it, kind, extra = field
     vals = [v for v in (get_path(d, path) for d in coll["docs"]) if v is not None]
+    # Numeri: confronto semplice oppure intervallo (IN_RANGE, 20% dei casi).
     if kind == "num":
         r = rng.random()
         if r < 0.2 and len(set(vals)) > 3:
@@ -184,6 +228,7 @@ def make_cond(rng, coll, field, allow_not=False):
         v = rng.choice(vals)
         return dict(q=f".{path} {op} {lit(v)}", nl=("con", f"{it} {OPS_NL[op]} {v}"),
                     f=lambda d, p=path, op=op, v=v: (lambda x: x is not None and PY[op](x, v))(get_path(d, p)))
+    # Testi e valori enumerati: uguale o diverso; con allow_not anche la forma NOT (...).
     if kind in ("enum", "text"):
         v = rng.choice(vals)
         if allow_not and rng.random() < 0.5:
@@ -192,10 +237,12 @@ def make_cond(rng, coll, field, allow_not=False):
         op = rng.choice(["=", "=", "!="])
         return dict(q=f".{path} {op} {lit(v)}", nl=("con", f"{it} {OPS_NL[op]} {v}"),
                     f=lambda d, p=path, op=op, v=v: PY[op](get_path(d, p), v))
+    # Booleani: vero o falso.
     if kind == "bool":
         v = rng.random() < 0.5
         return dict(q=f".{path} = {lit(v)}", nl=("con", f"{it} {'vero' if v else 'falso'}"),
                     f=lambda d, p=path, v=v: get_path(d, p) is v)
+    # Campi nulli: IS NULL / IS NOT NULL (in J-CO-QL+ serve la parola FIELD prima del campo).
     if kind == "null":
         isnull = rng.random() < 0.5
         return dict(q=f"FIELD .{path} {'IS NULL' if isnull else 'IS NOT NULL'}",
@@ -204,9 +251,13 @@ def make_cond(rng, coll, field, allow_not=False):
     raise ValueError(kind)
 
 
+# Frasi di apertura delle richieste, scelte a caso per variare il linguaggio.
 OPENERS = ["Mostrami", "Dammi", "Elenca", "Trova", "Voglio vedere", "Fammi vedere"]
 
 
+# Esempio di filtro su una collezione. Famiglie: get_all (tutta la collezione), single (una condizione),
+# and / or (2-3 condizioni), not. Si prova fino a 30 volte finche' la condizione seleziona almeno un documento
+# e non tutti (altrimenti l'esempio non insegna nulla).
 def gen_filter_example(rng, db):
     cname = rng.choice(list(db["collections"]))
     coll = db["collections"][cname]
@@ -234,16 +285,19 @@ def gen_filter_example(rng, db):
 
 
 # ----------------------------------------------------------------------------- array e JOIN
+# Alias degli elementi di un array e coppie di alias per i join. Qui sono casuali: la v3 li rende posizionali.
 ALIASES = ["e", "el", "x", "r", "elem"]
 JOIN_ALIASES = [("a", "b"), ("x", "y"), ("p", "q"), ("o", "u")]
 
 
+# Nei filtri sugli elementi di un array il campo si scrive .alias.item.campo: riscrive il percorso nella condizione.
 def _rewrite_path(q, sub, alias):
     new, n = re.subn(r"\.%s\b" % re.escape(sub), f".{alias}.item.{sub}", q, count=1)
     assert n == 1, (q, sub)
     return new
 
 
+# Esempio su array: 'array_expand' (una riga per elemento, EXPAND UNPACK) o 'array_filter' (con filtro sugli elementi).
 def gen_array_example(rng, db):
     cands = [(c, sp) for c, v in db["collections"].items() for sp in v["specs"] if sp[2] in ("arr_obj", "arr_scalar")]
     if not cands:
@@ -276,6 +330,8 @@ def gen_array_example(rng, db):
     return None
 
 
+# Esempio di join (versione v1): una relazione del database, in forma diretta (campo con _id) o su array
+# (si espande l'array in una collezione temporanea chaintemp e poi si fa il join). Alias casuali.
 def gen_join_example(rng, db):
     rels = [(c, sp) for c, v in db["collections"].items() for sp in v["specs"] if sp[2] in ("ref", "arr_ref")]
     if not rels:
@@ -310,6 +366,7 @@ def gen_join_example(rng, db):
     return dict(family="join_array", coll=a, nl=nl, query=q, expected=n)
 
 
+# Sceglie il tipo di esempio con dei pesi (filtri 10, array 4, join 4) e riprova fino a 5 volte se non ci riesce.
 def gen_example(rng, db):
     group = rng.choices(["filter", "array", "join"], weights=[10, 4, 4])[0]
     for _ in range(5):
@@ -320,10 +377,13 @@ def gen_example(rng, db):
 
 
 # ----------------------------------------------------------------------------- GROUP, operazioni insiemistiche, proiezioni
+# Converte un nome in camelCase (es. 'order_items' -> 'OrderItems').
 def _camel(s):
     return "".join(p.capitalize() for p in re.split(r"[^A-Za-z0-9]+", s) if p)
 
 
+# Raggruppamento per un campo (GROUP PARTITION), con filtro facoltativo prima. Risultato atteso = numero di gruppi.
+# Si usano solo campi con 2-12 valori distinti. force_cond=True obbliga il filtro (famiglia group_filter).
 def gen_group_example(rng, db, force_cond=False):
     cname = rng.choice(list(db["collections"]))
     coll = db["collections"][cname]
@@ -350,6 +410,8 @@ def gen_group_example(rng, db, force_cond=False):
     return dict(family="group_filter" if cond else "group", coll=cname, nl=nl, query=q, expected=len(vals))
 
 
+# Operazioni su insiemi: due filtri salvati (SAVE AS) e poi MERGE, INTERSECT o SUBTRACT tra le due collezioni.
+# Il risultato atteso si calcola con gli insiemi Python. Si scartano i casi banali (insieme vuoto, risultato uguale a un insieme).
 def gen_setop_example(rng, db, force_op=None, null_first=False):
     cname = rng.choice(list(db["collections"]))
     coll = db["collections"][cname]
@@ -391,6 +453,7 @@ def gen_setop_example(rng, db, force_op=None, null_first=False):
     return dict(family="setop_" + op.lower(), coll=cname, nl=nl, query=q, expected=len(res))
 
 
+# Proiezione: solo alcuni campi dei documenti (GENERATE BUILD).
 def gen_project_example(rng, db):
     cname = rng.choice(list(db["collections"]))
     coll = db["collections"][cname]
@@ -406,12 +469,14 @@ def gen_project_example(rng, db):
     return dict(family="project", coll=cname, nl=nl, query=q, expected=len(coll["docs"]), fields=[n for n, _ in pick])
 
 
+# Sceglie a caso tra raggruppamento, operazione su insiemi e proiezione.
 def gen_extra_example(rng, db):
     g = rng.choices(["group", "setop", "project"], weights=[4, 4, 3])[0]
     return {"group": gen_group_example, "setop": gen_setop_example, "project": gen_project_example}[g](rng, db)
 
 
 # ----------------------------------------------------------------------------- v2: esempi mirati (join, NULL, group_filter, merge)
+# Versione v2: esempi mirati sulle famiglie piu' deboli (join, campi nulli, raggruppamento con filtro, merge).
 JOIN_VERBS2 = ["Collega", "Metti in relazione", "Incrocia", "Associa", "Abbina", "Combina", "Mostrami", "Visualizza"]
 JOIN_ALIASES2 = JOIN_ALIASES + [("c", "d"), ("m", "n"), ("l", "r"), ("s", "t")]
 ALIASES2 = ALIASES + ["i", "it", "k"]
@@ -482,6 +547,7 @@ def gen_null_example(rng, db):
     return None
 
 
+# Sceglie a caso un esempio mirato, con dei pesi.
 def gen_focus_example(rng, db):
     g = rng.choices(["join", "null", "null_setop", "group_filter", "merge"], weights=[6, 4, 2, 3, 3])[0]
     if g == "join":
@@ -497,6 +563,8 @@ def gen_focus_example(rng, db):
 
 
 # ----------------------------------------------------------------------------- main
+# Parametri: numero di database, esempi per database, quota di database tenuti fuori, seme, cartella di uscita,
+# esempi extra e opzioni della v2 (database nuovi ed esempi mirati).
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dbs", type=int, default=20)
@@ -512,23 +580,30 @@ def main():
     a = ap.parse_args()
     rng = random.Random(a.seed)
     os.makedirs(a.out, exist_ok=True)
+    # Database in alternanza inglese/italiano (indice pari = inglese).
     dbs = [make_database(rng, i, "en" if i % 2 == 0 else "it") for i in range(a.dbs)]
+    # Gli ultimi database sono 'heldout': non entrano nel training, servono a valutare su schemi mai visti.
     n_held = max(1, round(a.dbs * a.heldout))
     held = {d["name"] for d in dbs[-n_held:]}
+    # seen: elenco degli esempi gia' generati (database, richiesta, query), per non scrivere duplicati.
     seen = set()
     f_tr = open(os.path.join(a.out, "dataset_train.jsonl"), "w", encoding="utf-8")
     f_me = open(os.path.join(a.out, "dataset_meta.jsonl"), "w", encoding="utf-8")
     for db in dbs:
+        # Schema del database come lo scoprirebbe il backend: finira' nel prompt.
         schema = {c: discover(v["docs"], a.backend_dir) for c, v in db["collections"].items()}
         db["schema"] = schema
         split = "heldout" if db["name"] in held else "train"
         got = 0
+        # Il generatore puo' restituire None (esempio impossibile con questi dati): in quel caso si ritenta.
         while got < a.per_db:
             ex = gen_example(rng, db)
             if ex is None or (db["name"], ex["nl"], ex["query"]) in seen:
                 continue
             seen.add((db["name"], ex["nl"], ex["query"]))
+            # Prompt breve identico a quello dell'applicazione (vedi ft_prompt.py).
             prompt = build_tuned_prompt(db["name"], schema, ex["nl"])
+            # Il file 'meta' ha tutti i dettagli (famiglia, risultato atteso, ...), quello di train solo istruzione e risposta.
             meta = dict(db=db["name"], split=split, **ex)
             f_me.write(json.dumps(dict(instruction=prompt, input="", output=ex["query"], meta=meta), ensure_ascii=False) + "\n")
             if split == "train":
@@ -558,6 +633,7 @@ def main():
         r3 = random.Random(a.seed + 2000)
         new_dbs = [make_database(r3, 500 + i, "en" if i % 2 == 0 else "it", null_rate=0.4) for i in range(a.v2_dbs)]
 
+        # Scrive un esempio di training (non duplicato) nei due file di uscita; torna True se l'ha scritto.
         def emit(db, ex):
             if ex is None or (db["name"], ex["nl"], ex["query"]) in seen:
                 return False
@@ -578,11 +654,13 @@ def main():
             while got < a.extra_per_db and tries < 400:
                 tries += 1
                 got += emit(db, gen_extra_example(r3, db))
+        # Esempi mirati: per i database di training, vecchi e nuovi.
         for db in [d for d in dbs if d["name"] not in held] + new_dbs:
             got = tries = 0
             while got < a.focus_per_db and tries < 400:
                 tries += 1
                 got += emit(db, gen_focus_example(r3, db))
+    # Salva i database (solo documenti), cosi' la verifica puo' ricaricare gli stessi dati in MongoDB.
     f_tr.close(); f_me.close()
     json.dump([{"name": d["name"], "style": d["style"], "split": "heldout" if d["name"] in held else "train",
                 "collections": {c: v["docs"] for c, v in d["collections"].items()}} for d in dbs + new_dbs],

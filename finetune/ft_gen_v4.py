@@ -18,10 +18,20 @@ condizione vera vince), funzioni fuzzy, traiettorie, funzioni definite dall'uten
 Le richieste sono costruite da modelli programmatici con piu' formulazioni (nessuna parafrasi Gemini): il risultato atteso
 (conteggio e, dove possibile, i valori dei campi nuovi) e' calcolato in Python sui dati e verificato per ESECUZIONE.
 
+COME E' FATTO IL FILE:
+  - ogni famiglia ha una funzione gen_*(rng, db, want) che costruisce UN esempio: dizionario con
+    family, coll (collezione principale), nl (richiesta), query (J-CO-QL+), expected (risultato atteso)
+    ed eventualmente check (controllo dei valori usato da ft_verify_v4.py); torna None se per quel
+    database l'esempio non e' possibile;
+  - GENS associa ogni famiglia alla sua funzione, TARGET dice quanti esempi di training produrre;
+  - main() genera i database, poi gli esempi famiglia per famiglia, scartando duplicati e prompt troppo lunghi.
+La parte casuale usa sempre un generatore con seme (rng): con gli stessi parametri si ottiene lo stesso dataset.
+
 Uso (venv del backend, da finetune\\):
     ..\\venv\\Scripts\\python.exe .\\ft_gen_v4.py --v4-dbs 60 --eval-dbs 6 --seed 11 --out out_v4
 Scrive in out_v4: dataset_meta.jsonl, dataset_train.jsonl, databases.json (stesso formato di v3).
 """
+# Importa i generatori di v1/v2 (g = ft_gen) e di v3 (g3 = ft_gen_v3), che qui vengono riusati.
 import argparse, json, os, random, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -29,34 +39,45 @@ import ft_gen as g
 import ft_gen_v3 as g3
 from ft_prompt import build_tuned_prompt
 
+# Limite del prompt in caratteri, uguale a v3: circa 1170 token, che entrano in max_length 1280 del training.
 MAX_PROMPT_CHARS = 2800          # come v3 (max_length 1280)
+# Frasi di apertura e verbi per i join, presi da ft_gen.py (varieta' delle richieste).
 VERBS = g.JOIN_VERBS2
 OPEN = g.OPENERS
 
+# Quanti esempi di training produrre per ogni famiglia (circa 1000 in tutto); con --scale si moltiplicano.
 # quanti esempi di training per famiglia (circa 1000 in tutto); le famiglie senza dati adatti ne producono meno
 TARGET = {"join3": 200, "translate": 130, "add_copy": 40, "add_calc": 25, "remove": 35, "rename": 30,
           "group_order": 50, "group_drop": 30, "group_two": 40, "filter_project": 80, "join_add": 70,
           "expand_cond": 30, "expand_two": 20, "derived": 120, "review": 100}
+# Esempi di sola valutazione per famiglia: vengono da database che il modello non vede mai in addestramento.
 EVAL_PER_FAMILY = 8              # esempi di sola valutazione per famiglia (database tenuti fuori)
 
 
+# Ultima parte di un percorso con il punto ('a.b.c' -> 'c').
 def _last(path):
     return path.split(".")[-1]
 
 
+# Nome (italiano) dell'entita' di una collezione, usato nelle richieste.
 def _pl(db, c):
     return db["collections"][c]["entity_it"]
 
 
+# Collezioni 'vere' del database: quelle con campi (le derivate e i dizionari hanno 'specs' vuote).
 def _real(db):
     return [c for c, v in db["collections"].items() if v["specs"]]
 
 
 # ----------------------------------------------------------------------------- database
+# Aggiunge al database 1-2 collezioni DIZIONARIO {_id, key, value}, costruite dai dati.
+# Torna quante ne ha create. Servono alla famiglia 'translate' (TRANSLATE con GET DICTIONARY).
 def add_dictionaries(rng, db):
     """Aggiunge 1-2 collezioni dizionario {_id, key, value} costruite dai dati del database."""
     style, cols, dbn = db["style"], db["collections"], db["name"]
     made = 0
+    # (a) Dizionario dei valori distinti di un campo enum/testo (2-12 valori, nessun nullo): ogni valore e' tradotto
+    # nella sua forma maiuscola. Il campo 'dict' conserva le informazioni per costruire richiesta e controllo.
     # (a) valori distinti di un campo enum/testo -> etichetta maiuscola
     cands = []
     for c in _real(db):
@@ -79,6 +100,7 @@ def add_dictionaries(rng, db):
                       "dict": dict(kind="enum", source=c, path=f[0], it=f[1], map=mp,
                                    newname=f"{leaf}_translated" if style == "en" else f"{leaf}_tradotto")}
         made += 1
+    # (b) Dizionario _id -> campo testo di una collezione referenziata: serve a sostituire una chiave esterna con il nome.
     # (b) _id di una collezione referenziata -> un suo campo testo (la FK viene tradotta in un nome)
     refs = [r for r in db["rels"] if r[2] == "ref"]
     rng.shuffle(refs)
@@ -99,6 +121,7 @@ def add_dictionaries(rng, db):
     return made
 
 
+# Database v4 = database v3 (collezioni, relazioni, derivate) + i dizionari.
 def make_database_v4(rng, idx, style):
     db = g3.make_database_v3(rng, idx, style)
     add_dictionaries(rng, db)
@@ -106,10 +129,13 @@ def make_database_v4(rng, idx, style):
 
 
 # ----------------------------------------------------------------------------- join a tre collezioni
+# Quante relazioni collegano la coppia di collezioni x, y (in qualunque direzione).
 def _pair_rel_count(db, x, y):
     return sum(1 for r in db["rels"] if {r[0], r[1]} == {x, y})
 
 
+# Cerca le catene possibili per un join a tre collezioni: due relazioni 'ref' che condividono UNA collezione.
+# Torna (relazione1, relazione2, collezione in comune s, terza collezione z).
 def chain_candidates(db):
     refs = [r for r in db["rels"] if r[2] == "ref"]
     out = []
@@ -124,6 +150,7 @@ def chain_candidates(db):
             s = next(iter(shared))
             z = next(iter(allc - {r1[0], r1[1]}))
             other = next(iter({r1[0], r1[1]} - {s}))
+            # Si escludono le catene ambigue: una sola relazione per coppia, e la terza collezione non collegata anche all'altra.
             # nessuna ambiguita': una sola relazione per coppia, e la terza collezione non e' collegata anche all'altra
             if _pair_rel_count(db, r1[0], r1[1]) != 1 or _pair_rel_count(db, r2[0], r2[1]) != 1 or _pair_rel_count(db, z, other):
                 continue
@@ -131,6 +158,8 @@ def chain_candidates(db):
     return out
 
 
+# Join a tre collezioni: prima JOIN delle prime due, SAVE AS chaintemp1, poi JOIN della temporanea con la terza.
+# Alias posizionali x/y come in v3; la condizione del secondo join dipende da quale collezione ha la chiave esterna.
 def gen_join3(rng, db, want=None):
     cands = chain_candidates(db)
     if not cands:
@@ -152,6 +181,7 @@ def gen_join3(rng, db, want=None):
     q = (f"JOIN OF COLLECTIONS {first}@{dbn} AS x, {second}@{dbn} AS y CASE WHERE .{al[h1]}.{fk1} = .{al[t1]}._id; "
          f"SAVE AS chaintemp1@{dbn}; GET COLLECTION chaintemp1; "
          f"JOIN OF COLLECTIONS {left} CASE WHERE {cond2};")
+    # Risultato atteso: si ripetono i due join sui dati in Python e si contano le righe che ne escono.
     # risultato atteso, calcolato sui dati
     D = {c: {d["_id"]: d for d in cols[c]["docs"]} for c in (h1, t1, h2, t2)}
     pairs = [(d, D[t1][d[fk1]]) for d in cols[h1]["docs"] if d[fk1] in D[t1]]
@@ -173,6 +203,8 @@ def gen_join3(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- TRANSLATE
+# Famiglia 'translate': aggiunge un campo tradotto con TRANSLATE e un dizionario, con un filtro facoltativo (30%).
+# Il controllo 'values' verifica che ogni documento abbia il valore tradotto giusto.
 def gen_translate(rng, db, want=None):
     dicts = [(c, v["dict"]) for c, v in db["collections"].items() if v.get("dictionary")]
     if not dicts:
@@ -209,6 +241,8 @@ def gen_translate(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- ADD FIELDS / REMOVE FIELDS
+# Condizione facoltativa (40%) per le famiglie ADD/REMOVE FIELDS: torna la condizione e i documenti che la soddisfano;
+# se la condizione non filtra nulla o filtra tutto, non si usa.
 def _scope(rng, src):
     """Condizione opzionale: (testo query 'CASE WHERE ... ', testo nl, documenti)."""
     if rng.random() < 0.4:
@@ -219,10 +253,13 @@ def _scope(rng, src):
     return None, src["docs"]
 
 
+# Famiglie add_copy, add_calc, remove, rename: modificano i campi dei documenti con ADD FIELDS / REMOVE FIELDS.
+# Ciascuna porta un controllo sui valori (copia uguale all'originale, calcolo giusto, campi assenti, rinomina).
 def gen_fields(rng, db, want=None):
     cols = db["collections"]
     c = rng.choice(_real(db))
     src = cols[c]
+    # Solo campi semplici (numeri, testi, booleani, nulli): niente array o oggetti.
     simple = [s for s in src["specs"] if s[2] in ("num", "enum", "text", "bool", "null")]
     if len(simple) < 3:
         return None
@@ -231,6 +268,7 @@ def gen_fields(rng, db, want=None):
     tail = f" {cond['nl'][0]} {cond['nl'][1]}" if cond else ""
     op, pl, style = rng.choice(OPEN), src["entity_it"], db["style"]
     fam = want or rng.choices(["add_copy", "add_calc", "remove", "rename"], weights=[4, 2, 3, 3])[0]
+    # Copia di un campo con un nuovo nome.
     if fam == "add_copy":
         s = rng.choice(simple)
         new = f"{s[0]}_copy" if style == "en" else f"{s[0]}_copia"
@@ -238,6 +276,7 @@ def gen_fields(rng, db, want=None):
         nl = rng.choice([f"{op} {pl}{tail} aggiungendo un campo {new} con il valore di {s[1]}",
                          f"{op} {pl}{tail} con in più il campo {new} uguale a {s[1]}"])
         chk = dict(kind="equal", pairs=[[new, s[0]]])
+    # Campo calcolato: un numero moltiplicato per una costante.
     elif fam == "add_calc":
         nums = [s for s in simple if s[2] == "num"]
         if not nums:
@@ -249,6 +288,7 @@ def gen_fields(rng, db, want=None):
         nl = rng.choice([f"{op} {pl}{tail} aggiungendo il campo {new} pari a {s[1]} moltiplicato per {k}",
                          f"{op} {pl}{tail} con in più {new}, cioe' {s[1]} per {k}"])
         chk = dict(kind="values", field=new, map={d["_id"]: d[s[0]] * k for d in docs if d.get(s[0]) is not None})
+    # Rimozione di uno o due campi.
     elif fam == "remove":
         gone = rng.sample(simple, rng.choice([1, 2]))
         q = f"GET COLLECTION {c}; {head} REMOVE FIELDS {{ " + ", ".join(f".{s[0]}" for s in gone) + " };"
@@ -256,6 +296,7 @@ def gen_fields(rng, db, want=None):
         nl = rng.choice([f"{op} {pl}{tail} senza il campo {lst}" if len(gone) == 1 else f"{op} {pl}{tail} senza i campi {lst}",
                          f"{op} {pl}{tail} togliendo {lst}"])
         chk = dict(kind="absent", fields=[s[0] for s in gone])
+    # Rinomina = ADD FIELDS con il nuovo nome + REMOVE FIELDS con il vecchio, nella stessa query.
     else:
         s = rng.choice(simple)
         new = f"{s[0]}_new" if style == "en" else f"{s[0]}_nuovo"
@@ -267,11 +308,15 @@ def gen_fields(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- GROUP avanzato
+# Famiglie group_order, group_drop, group_two: raggruppamento (GROUP PARTITION) con ordinamento degli elementi di
+# ogni gruppo, con rimozione del campo di raggruppamento o con raggruppamento per due campi.
+# Risultato atteso = numero di gruppi (valori distinti della chiave).
 def gen_group_adv(rng, db, want=None):
     cols = db["collections"]
     c = rng.choice(_real(db))
     src = cols[c]
     fields = g.leaf_fields(src)
+    # Si raggruppa solo per campi enum/testo/booleani, senza valori nulli e con 2-20 gruppi.
     gf = [f for f in fields if f[2] in ("enum", "text", "bool")]
     if not gf:
         return None
@@ -288,6 +333,7 @@ def gen_group_adv(rng, db, want=None):
     keys = {tuple(g.get_path(d, f[0]) for f in by) for d in src["docs"]}
     if any(None in k for k in keys) or not 2 <= len(keys) <= 20:
         return None
+    # Nome del campo che contiene i gruppi, ad esempio 'ordersByStatus' (camelCase).
     into = g._camel(c) + "By" + "".join(g._camel(f[0]) for f in by)
     into = into[0].lower() + into[1:]
     q = f"GET COLLECTION {c}; GROUP PARTITION TRUE BY " + ", ".join(f".{f[0]}" for f in by) + f" INTO .{into}"
@@ -296,6 +342,7 @@ def gen_group_adv(rng, db, want=None):
         q += " DROP GROUPING FIELDS"
         extra = rng.choice([", senza ripetere il campo di raggruppamento", ", togliendo il campo usato per raggruppare"])
     elif fam == "group_order":
+        # Ordinamento degli elementi di ogni gruppo: tipo NUMERIC per i numeri, STRING per gli altri; direzione ASC/DESC o omessa.
         ords = [f for f in fields if f[2] in ("num", "enum", "text") and f[0] != f1[0]]
         if not ords:
             return None
@@ -311,6 +358,8 @@ def gen_group_adv(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- proiezione dopo filtro, JOIN con campi aggiunti
+# Famiglia filter_project: filtro seguito da una proiezione (GENERATE BUILD) di 1-3 campi.
+# Controllo 'present': i campi scelti devono comparire nei risultati.
 def gen_filter_project(rng, db, want=None):
     cols = db["collections"]
     c = rng.choice(_real(db))
@@ -332,12 +381,14 @@ def gen_filter_project(rng, db, want=None):
     return dict(family="filter_project", coll=c, nl=nl, query=q, expected=len(docs), check=dict(kind="present", fields=[s[0] for s in pick]))
 
 
+# Famiglia join_add: join con un campo aggiunto, preso dalla collezione referenziata (GENERATE ADD FIELDS).
 def gen_join_add(rng, db, want=None):
     refs = [r for r in db["rels"] if r[2] == "ref"]
     if not refs:
         return None
     a, b, _, fk = rng.choice(refs)
     cols, dbn = db["collections"], db["name"]
+    # Solo coppie con UNA relazione: con piu' relazioni la richiesta sarebbe ambigua.
     if _pair_rel_count(db, a, b) != 1:
         return None
     txt = [s for s in cols[b]["specs"] if s[2] in ("text", "enum", "num", "bool")]
@@ -360,6 +411,7 @@ def gen_join_add(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- EXPAND avanzato
+# Famiglie expand_cond e expand_two: EXPAND UNPACK su array, con una condizione oppure due volte di seguito.
 def gen_expand_adv(rng, db, want=None):
     cols = db["collections"]
     arrs = [(c, [s for s in cols[c]["specs"] if s[2] in ("arr_obj", "arr_scalar")]) for c in _real(db)]
@@ -369,6 +421,7 @@ def gen_expand_adv(rng, db, want=None):
     c, al = rng.choice(arrs)
     src = cols[c]
     pl, op = src["entity_it"], rng.choice(OPEN)
+    # Due EXPAND di seguito: una riga per ogni combinazione degli elementi dei due array (prodotto).
     if want == "expand_two" or (want is None and len(al) >= 2 and rng.random() < 0.4):
         if len(al) < 2:
             return None
@@ -381,6 +434,7 @@ def gen_expand_adv(rng, db, want=None):
         nl = rng.choice([f"{op} {pl} espandendo sia {a1[1]} sia {a2[1]}, una riga per ogni combinazione",
                          f"Espandi {a1[1]} e anche {a2[1]} di {pl} in righe separate"])
         return dict(family="expand_two", coll=c, nl=nl, query=q, expected=n)
+    # Un solo EXPAND con condizione: si espandono solo i documenti che la soddisfano.
     a = rng.choice(al)
     e = rng.choice(g.ALIASES)
     cond = g.make_cond(rng, src, rng.choice(g.leaf_fields(src)))
@@ -395,6 +449,8 @@ def gen_expand_adv(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- collezioni derivate
+# Famiglia derived: filtro su una collezione derivata (risultato di un join gia' salvato), con percorsi del tipo .o.campo.
+# La condizione e' scritta sul campo dell'una o dell'altra collezione unita.
 def gen_derived(rng, db, want=None):
     ders = [(c, v) for c, v in db["collections"].items() if v.get("derived")]
     if not ders:
@@ -416,6 +472,7 @@ def gen_derived(rng, db, want=None):
     if not 0 < len(hit) < len(dv["docs"]):
         return None
     path = fld[0]
+    # Nella query il percorso del campo passa dalla chiave della collezione di origine (es. .o.campo).
     q = f"GET COLLECTION {dname}; FILTER CASE WHERE " + cond["q"].replace(f".{path}", f".{key}.{path}", 1) + ";"
     pa, pb, op = _pl(db, a), _pl(db, b), rng.choice(OPEN)
     cl = f"{cond['nl'][0]} {cond['nl'][1]}"
@@ -425,6 +482,7 @@ def gen_derived(rng, db, want=None):
 
 
 # ----------------------------------------------------------------------------- ripasso famiglie deboli di v3
+# Famiglia review: ripasso delle famiglie piu' deboli di v3 (join su array, raggruppamento con filtro, filtro con NOT).
 def gen_review(rng, db, want=None):
     sub = {"name": db["name"], "collections": {c: db["collections"][c] for c in _real(db)}}
     r = rng.choices(["join_array", "group_filter", "not"], weights=[4, 3, 2])[0]
@@ -432,6 +490,7 @@ def gen_review(rng, db, want=None):
         return g3.gen_join_v3(rng, db, "array")
     if r == "group_filter":
         return g.gen_group_example(rng, sub, force_cond=True)
+    # La variante con NOT esce di rado da gen_filter_example: si riprova fino a 40 volte.
     for _ in range(40):                       # la famiglia 'not' esce di rado da gen_filter_example
         ex = g.gen_filter_example(rng, sub)
         if ex and ex["family"] == "not":
@@ -440,12 +499,15 @@ def gen_review(rng, db, want=None):
     return None
 
 
+# Famiglia -> funzione che genera i suoi esempi (alcune funzioni gestiscono piu' famiglie e scelgono con 'want').
 GENS = {"join3": gen_join3, "translate": gen_translate, "add_copy": gen_fields, "add_calc": gen_fields, "remove": gen_fields,
         "rename": gen_fields, "group_order": gen_group_adv, "group_drop": gen_group_adv, "group_two": gen_group_adv,
         "filter_project": gen_filter_project, "join_add": gen_join_add, "expand_cond": gen_expand_adv,
         "expand_two": gen_expand_adv, "derived": gen_derived, "review": gen_review}
 
 
+# Parametri: numero di database di training e di valutazione, esempi di valutazione per famiglia,
+# fattore di scala degli obiettivi, seme, cartella di uscita.
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--v4-dbs", type=int, default=60)
@@ -456,11 +518,14 @@ def main():
     ap.add_argument("--out", default="out_v4")
     ap.add_argument("--backend-dir", default=os.path.join(HERE, "..", "backend", "database"))
     a = ap.parse_args()
+    # Seme derivato (+4000): a parita' di --seed i dati sono diversi da quelli delle versioni precedenti.
     rng = random.Random(a.seed + 4000)
     os.makedirs(a.out, exist_ok=True)
+    # Database: i primi sono di training, gli ultimi di sola valutazione (split 'heldout').
     dbs = []
     for i in range(a.v4_dbs + a.eval_dbs):
         split = "train" if i < a.v4_dbs else "heldout"
+        # Lo schema nel prompt deve entrare nel limite: se il database e' troppo grande se ne genera un altro (fino a 60 tentativi).
         for _ in range(60):
             db = make_database_v4(rng, 900 + i, "en" if i % 2 == 0 else "it")
             db["schema"] = {c: g.discover(v["docs"], a.backend_dir) for c, v in db["collections"].items()}
@@ -474,6 +539,8 @@ def main():
     f_me = open(os.path.join(a.out, "dataset_meta.jsonl"), "w", encoding="utf-8")
     seen, stats, longest = set(), {}, 0
 
+    # Scrive un esempio nei file di uscita se e' valido: famiglia giusta, non duplicato, prompt entro il limite.
+    # Il file 'meta' contiene anche le informazioni di controllo, quello di train solo prompt e query.
     def emit(db, ex, fam):
         nonlocal longest
         if ex is None or (fam != "review" and ex["family"] != fam):
@@ -493,6 +560,8 @@ def main():
         stats[key] = stats.get(key, 0) + 1
         return True
 
+    # Per ogni famiglia si riempiono le quote di training e di valutazione, estraendo database a caso e tentando
+    # al piu' 80 volte per esempio richiesto (le famiglie senza dati adatti ne producono meno).
     for fam, gen in GENS.items():
         for split, quota in (("train", round(TARGET[fam] * a.scale)), ("heldout", a.eval_per_family if fam != "review" else 0)):
             pool = [d for d in dbs if d["split"] == split]
@@ -502,6 +571,7 @@ def main():
                 db = rng.choice(pool)
                 got += emit(db, gen(rng, db, fam), fam)
     f_tr.close(); f_me.close()
+    # Salva i database (solo documenti): servono a ricaricare i dati in MongoDB durante la verifica.
     json.dump([{"name": d["name"], "style": d["style"], "split": d["split"],
                 "collections": {c: v["docs"] for c, v in d["collections"].items()}} for d in dbs],
               open(os.path.join(a.out, "databases.json"), "w", encoding="utf-8"), ensure_ascii=False)

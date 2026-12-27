@@ -5,21 +5,34 @@ Perche': le richieste di ft_gen sono volutamente meccaniche ("camere con occupat
 da robot. Gemini le riscrive, ma OGNI riscrittura e' controllata prima di entrare nel dataset:
   - contiene tutti i numeri e i valori (parole tra apici nella query) della richiesta originale;
   - mantiene il senso degli operatori (maggiore/minore/almeno/al massimo/diverso, senza/con assegnato);
-  - non contiene sintassi di query, non e' un duplicato, non e' troppo simile a una richiesta dei test (mmai nel training).
+  - non contiene sintassi di query, non e' un duplicato, non e' troppo simile a una richiesta dei test (mai nel training).
 Riprendibile: scrive paraphrases.jsonl riga per riga e salta gli esempi gia' fatti.
+
+STRUTTURA DEL FILE:
+  1. costanti e regole di controllo (OPS, NEED, SETWORDS, ...): cosa deve restare uguale nella riscrittura;
+  2. check_variant(): applica tutte le regole a UNA riscrittura e dice se e' accettabile (e perche' no);
+  3. make_prompt() / call_gemini(): la richiesta a Gemini e il suo invio;
+  4. selftest(): prova le regole su casi noti, senza chiamare Gemini;
+  5. main(): ciclo a blocchi, poi scrittura di train_final.jsonl ed eval_heldout.jsonl.
 
 Uso (dalla cartella finetune, dopo ft_gen.py):
     ..\\venv\\Scripts\\python.exe .\\ft_paraphrase.py --meta out\\dataset_meta.jsonl --out out
     ..\\venv\\Scripts\\python.exe .\\ft_paraphrase.py --selftest
+
+REQUISITI: la chiave GEMINI_API_KEY nel .env (non nel repository, vedi .env.example).
 """
 import argparse, csv, glob, json, os, re, sys, time
 
+# Cartella di questo script e cartella principale del progetto (dove stanno il .env e i CSV dei test).
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.join(HERE, "..")
+# Numeri, anche decimali (con punto o virgola).
 NUM = re.compile(r"\d+(?:[.,]\d+)?")
 
 # operatore (come scritto dal generatore) -> espressioni di cui almeno una deve comparire nella riscrittura
 OPS = [
+    # Per ogni operatore scritto dal generatore ('maggiore di', ...): le espressioni con cui lo si puo' dire in italiano.
+    # Se la richiesta originale lo contiene, la riscrittura deve contenere almeno una di queste espressioni.
     ("maggiore di",      ("maggior", "più di", "piu di", "superior", "oltre", "sopra", "eccede", "supera", ">")),
     ("di almeno",        ("almeno", "non meno", "minimo", "a partire", "pari o", "maggiore o uguale", "non inferior", ">=")),
     ("inferiore a",      ("inferior", "meno di", "minor", "sotto", "al di sotto", "più basso", "piu basso", "<")),
@@ -29,8 +42,12 @@ OPS = [
     ("assegnato",        ("assegnat", "valorizzat", "present", "indicat", "specificat", "compilat", "ha un", "hanno un", "con ")),
     ("senza",            ("senza", "privi", "priv", "manca", "non hanno", "non ha", "vuot", "null", "non specificat", "non assegnat")),
 ]
+# Parole di altre operazioni sugli insiemi (unione, intersezione, differenza): in una richiesta di filtro o di join
+# sono un segnale che la riscrittura ha cambiato significato, quindi la scartano.
 # parole che nel linguaggio indicano altre operazioni (MERGE/INTERSECT/SUBTRACT): vietate nelle richieste di filtro/join
 SETWORDS = re.compile(r"interse|differenza|sottra|unione|duplicat|\bunisci\b|\bunire\b")
+# Se la query ha una di queste operazioni, la riscrittura deve ancora nominarla (con una delle parole indicate);
+# altrimenti l'etichetta (la query) non sarebbe piu' motivata dalla richiesta.
 # la riscrittura deve conservare il concetto dell'operazione (altrimenti l'etichetta non e' piu' motivata dal testo)
 NEED = [
     ("INTERSECT COLLECTIONS", ("interse", "in comune", "contemporaneamente")),
@@ -39,14 +56,19 @@ NEED = [
     ("GROUP PARTITION",       ("grupp", "suddivid", "divid", "classific", "aggreg", "ripart", "raggrupp")),
     ("GENERATE BUILD",        ("sol", "unicament", "esclusivament", "limit", "restring")),
 ]
+# Query 'pure' (solo GET / EXPAND): una riscrittura non puo' aggiungere condizioni che la query non ha.
+# EXTRA_COND elenca le parole che introducono una condizione, PURE riconosce le query che ne hanno davvero.
 # query "pure" (solo GET / EXPAND): una riscrittura non puo' aggiungere condizioni che la query non ha
 EXTRA_COND = re.compile(r"\b(che|dove|solo|soltanto|attiv\w*|disponibil\w*|valid\w*|corrent\w*|principal\w*)\b")
 PURE = re.compile(r"\b(FILTER|JOIN|GROUP|MERGE|INTERSECT|SUBTRACT|BUILD)\b")
+# Il linguaggio non ha un ordinamento: una riscrittura di un raggruppamento ("per porto di partenza") non deve parlare di ordinare.
 # il linguaggio non ha un ordinamento: una riscrittura di un raggruppamento ("per porto di partenza") non deve parlare di ordinare
 ORDERING = re.compile(r"\bordin(?:a|ando|at[aeio]|ament)")
+# Pezzi di sintassi che non devono comparire in una richiesta scritta da una persona.
 SYNTAX = re.compile(r"\b(GET|FILTER|COLLECTION|EXPAND|JOIN|UNPACK|SELECT|WHERE|CASE)\b|;|\.\w+\.\w+|\bitem\b")
 
 
+# Estrae dalla richiesta i numeri e dalla query i valori tra apici: sono le 'ancore' che la riscrittura deve conservare.
 def anchors(nl, query):
     nums = [n.replace(",", ".") for n in NUM.findall(nl)]
     vals = [v for v in re.findall(r"'([^']+)'", query)]
@@ -54,24 +76,30 @@ def anchors(nl, query):
 
 
 def check_variant(orig_nl, query, v):
+    # Controllo di UNA riscrittura 'v' rispetto alla richiesta originale e alla query: torna None se va bene,
+    # altrimenti il motivo dello scarto (le prime due parole del motivo vengono contate in scarti_motivi.json).
     """None se la riscrittura e' accettabile, altrimenti il motivo."""
     if not isinstance(v, str):
         return "non e' una stringa"
     v = v.strip()
+    # Lunghezza ragionevole: ne' una parola sola, ne' un paragrafo.
     if not 8 <= len(v) <= 220:
         return "lunghezza"
     if SYNTAX.search(v):
         return "contiene sintassi di query"
+    # Uniforma 'piu'' e 'po'' (scritti con l'apostrofo) alle forme con accento per confrontare i testi.
     low = v.lower().replace("piu'", "più").replace("po'", "poco")
     if ORDERING.search(low):
         return "parla di ordinamento"
     if not re.search(r"\b(MERGE|INTERSECT|SUBTRACT)\b", query) and SETWORDS.search(low):
         return "parola di altra operazione"
+    # Tutti i numeri della richiesta originale devono comparire anche nella riscrittura.
     nums, vals = anchors(orig_nl, query)
     vnums = {n.replace(",", ".") for n in NUM.findall(v)}
     for n in nums:
         if n not in vnums:
             return f"manca il numero {n}"
+    # I valori (parole tra apici nella query) devono comparire nella riscrittura, senza distinguere maiuscole.
     # il chiaro-scuro dei valori: la parola deve comparire (senza distinzione tra maiuscole)
     for val in vals:
         if val.lower() not in low:
@@ -85,6 +113,7 @@ def check_variant(orig_nl, query, v):
     for key, alts in OPS:
         if key in o and not any(a in low for a in alts):
             return f"operatore '{key}' perso"
+    # Un operatore non deve diventare il suo opposto (maggiore -> minore): ALTS_OK_* sono le espressioni accettate.
     # operatori opposti introdotti per errore
     if "maggiore di" in o and any(x in low for x in ("inferior", "meno di", "minor", "sotto")) and not any(x in low for x in ALTS_OK_UP):
         return "operatore invertito"
@@ -93,15 +122,19 @@ def check_variant(orig_nl, query, v):
     return None
 
 
+# Espressioni dell'operatore 'maggiore' e 'minore': se compaiono anche nell'originale non e' un'inversione.
 ALTS_OK_UP = ("maggior", "più di", "piu di", "superior", "oltre", "sopra")
 ALTS_OK_DOWN = ("inferior", "meno di", "minor", "sotto")
 
 
+# Somiglianza tra due testi (indice di Jaccard sulle parole): 0 = nessuna parola in comune, 1 = stesse parole.
 def similar(a, b):
     ta, tb = set(re.findall(r"\w+", a.lower())), set(re.findall(r"\w+", b.lower()))
     return len(ta & tb) / max(1, len(ta | tb))
 
 
+# Cosi' i test misurano la capacita' del modello e non la memoria: nessuna richiesta di test finisce nel training.
+# I CSV dei test si cercano nella cartella principale del progetto.
 def load_test_requests():
     """Richieste dei test gia' fatti (nei CSV della cartella del progetto): mai nel training."""
     out = set()
@@ -116,6 +149,8 @@ def load_test_requests():
     return out
 
 
+# Prompt per Gemini: regole di fedelta' e formato JSON della risposta (2 riscritture per richiesta).
+# Il testo non va cambiato a cuor leggero: le regole qui devono corrispondere ai controlli di check_variant.
 def make_prompt(items):
     return f"""Riscrivi ciascuna richiesta in italiano naturale, come la scriverebbe una persona vera che interroga un database.
 Per ogni richiesta dammi 2 riscritture DIVERSE tra loro e diverse dall'originale.
@@ -135,6 +170,8 @@ Richieste:
 {json.dumps(items, ensure_ascii=False)}"""
 
 
+# Chiamata a Gemini con risposta forzata in formato JSON e temperatura alta (piu' varieta' nelle riscritture).
+# La chiave arriva dalla variabile d'ambiente GEMINI_API_KEY (letta dal .env).
 def call_gemini(prompt, temperature=0.9):
     try:
         from dotenv import load_dotenv
@@ -148,6 +185,8 @@ def call_gemini(prompt, temperature=0.9):
     return m.generate_content(prompt).text
 
 
+# Prova delle regole di controllo SENZA chiamare Gemini: ogni caso ha una riscrittura e l'esito atteso
+# (True = deve essere accettata, False = deve essere scartata, con il motivo nel commento).
 def selftest():
     q = "GET COLLECTION rooms; FILTER CASE WHERE .view = 'giardino' AND .beds >= 2;"
     nl = "Mostrami camere con vista uguale a giardino e con letti di almeno 2"
@@ -195,6 +234,8 @@ def selftest():
     return bad
 
 
+# Parametri: file dei metadati, cartella di uscita, richieste per chiamata, pausa tra le chiamate
+# (per rispettare la quota di Gemini) e quota di esempi che mantengono anche la richiesta originale.
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", default=os.path.join("out", "dataset_meta.jsonl"))
@@ -206,30 +247,38 @@ def main():
     a = ap.parse_args()
     if a.selftest:
         sys.exit(1 if selftest() else 0)
+    # Legge i metadati (una riga per esempio) e le riscritture gia' fatte: se lo script si interrompe, riparte da dove era arrivato.
     rows = [json.loads(l) for l in open(a.meta, encoding="utf-8")]
     pfile = os.path.join(a.out, "paraphrases.jsonl")
     done = {}
     if os.path.exists(pfile):
         for l in open(pfile, encoding="utf-8"):
             r = json.loads(l); done[r["i"]] = r
+    # Richieste dei test da evitare nel training.
     tests = load_test_requests()
     print(f"{len(rows)} esempi; gia' fatti {len(done)}; richieste di test da evitare: {len(tests)}")
+    # Esempi ancora da riscrivere.
     todo = [i for i in range(len(rows)) if i not in done]
     stats = {"ok": 0, "scartate": 0}; why = {}
     with open(pfile, "a", encoding="utf-8") as fh:
+        # Si lavora a blocchi per ridurre le chiamate; 'items' associa ad ogni indice la sua richiesta originale.
         for s in range(0, len(todo), a.batch):
             idx = todo[s:s + a.batch]
             items = {str(i): rows[i]["meta"]["nl"] for i in idx}
             try:
+                # Se una chiamata fallisce (quota, rete, JSON non valido) il blocco viene saltato dopo una pausa e si va avanti.
                 data = json.loads(call_gemini(make_prompt(items)))
             except Exception as ex:
                 print(f"   blocco {s // a.batch + 1}: errore {ex!r}"); time.sleep(a.pause); continue
             for i in idx:
+                # Per ogni esempio si tengono al massimo 4 riscritture, solo quelle che superano tutti i controlli.
                 good, seen = [], set()
                 for v in (data.get(str(i)) or [])[:4]:
                     r = check_variant(rows[i]["meta"]["nl"], rows[i]["output"], v)
+                    # Riscritture uguali tra loro o all'originale non servono.
                     if r is None and (v.strip().lower() in seen or v.strip() == rows[i]["meta"]["nl"]):
                         r = "duplicato"
+                    # Se somiglia troppo a una richiesta dei test, scartata.
                     if r is None and any(similar(v, t) >= 0.8 for t in tests):
                         r = "troppo simile a una richiesta di test"
                     if r:
@@ -237,10 +286,14 @@ def main():
                         k = " ".join(r.split(" ")[:2]); why[k] = why.get(k, 0) + 1
                     else:
                         good.append(v.strip()); seen.add(v.strip().lower()); stats["ok"] += 1
+                # Scrittura immediata riga per riga (flush): cosi' il lavoro fatto non si perde se lo script si interrompe.
                 fh.write(json.dumps({"i": i, "variants": good}, ensure_ascii=False) + "\n"); fh.flush()
                 done[i] = {"i": i, "variants": good}
             print(f"   blocco {s // a.batch + 1}/{(len(todo) + a.batch - 1) // a.batch}: accettate {stats['ok']}, scartate {stats['scartate']}")
             time.sleep(a.pause)
+    # Dataset finale: per ogni esempio le sue riscritture (ricontrollate) e, per una quota, anche la richiesta meccanica originale.
+    # Se nessuna riscrittura e' valida resta l'originale. Gli esempi 'train' vanno in train_final.jsonl,
+    # gli altri in eval_heldout.jsonl (valutazione, mai usata per addestrare).
     # dataset finale: ogni esempio con le sue riscritture (e, per una quota, anche la richiesta originale)
     import random
     rng = random.Random(1)
@@ -251,9 +304,11 @@ def main():
         if not texts or rng.random() < a.keep_original:
             texts.append(r["meta"]["nl"])
         for t in texts:
+            # Sostituisce nel prompt breve solo la parte RICHIESTA, lasciando invariati schema e istruzioni.
             prompt = re.sub(r'RICHIESTA: ".*"\n$', lambda m: f'RICHIESTA: "{t}"\n', r["instruction"])
             rec = {"instruction": prompt, "input": "", "output": r["output"]}
             (tr if r["meta"]["split"] == "train" else ev).append((rec, dict(rec, meta=dict(r["meta"], nl_variant=t))))
+    # Motivi di scarto: utili per capire quali regole scartano di piu'.
     json.dump(why, open(os.path.join(a.out, "scarti_motivi.json"), "w"), ensure_ascii=False, indent=1)
     with open(os.path.join(a.out, "train_final.jsonl"), "w", encoding="utf-8") as f:
         for rec, _ in tr: f.write(json.dumps(rec, ensure_ascii=False) + "\n")

@@ -16,19 +16,27 @@ Uso (backend e MongoDB avviati, Ollama attivo), da finetune\\soup:
                  backend (POST /api/eval/build_prompt): e' il confronto equo per il modello base.
 In entrambi i casi: UN solo tentativo, nessuna correzione automatica, stessa esecuzione e stesso oracolo.
 """
+# VERSIONI DELLO SCRIPT DI VALUTAZIONE (stessa logica, funzioni crescenti):
+#   ft_eval.py        solo Ollama, un tentativo per richiesta (questo file);
+#   ft_eval_retry.py  in piu' --retry: rigenera le query rifiutate dal parser, mostrando l'errore al modello;
+#   ft_eval_cpp.py    in piu' generazione con llama-server (--llamacpp) e con Gemini (--gemini): e' quello usato per i risultati finali.
 import argparse, collections, csv, json, os, random, re, time
 
 
+# Toglie le recinzioni di codice (```) che i modelli a volte mettono attorno alla query.
 def clean(txt):
     t = txt.strip()
     t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t).strip()
     return t
 
 
+# Normalizza una query per il confronto testuale: spazi ripetuti e ';' finale non contano.
 def norm(q):
     return re.sub(r"\s+", " ", q).strip().rstrip(";").strip()
 
 
+# Parametri: modello, file degli esempi tenuti fuori e dei database, quanti esempi per famiglia, seme del campione,
+# indirizzi di backend / Ollama / MongoDB, tipo di prompt e file di uscita.
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -46,14 +54,17 @@ def main():
     a = ap.parse_args()
 
     import requests
+    # Esempi tenuti fuori (database mai visti in addestramento), raggruppati per famiglia.
     rows = [json.loads(l) for l in open(a.eval, encoding="utf-8")]
     by = collections.defaultdict(list)
     for r in rows:
         by[r["meta"]["family"]].append(r)
+    # Campione riproducibile: lo stesso numero di esempi per ogni famiglia, con seme fisso.
     rng = random.Random(a.seed)
     sample = [x for fam in sorted(by) for x in rng.sample(by[fam], min(a.per_family, len(by[fam])))]
     print(f"modello {a.model}: {len(rows)} esempi tenuti fuori, campione di {len(sample)} su {len(by)} famiglie")
 
+    # Caricamento dei database sintetici in MongoDB (ricreati da zero), a meno di --no-seed.
     mongo = None
     if not a.no_seed:
         from pymongo import MongoClient
@@ -67,15 +78,18 @@ def main():
         print("database sintetici caricati in MongoDB")
 
     res, tally = [], collections.defaultdict(collections.Counter)
+    # Per ogni richiesta: prompt -> generazione -> esecuzione -> confronto con il risultato atteso.
     for k, r in enumerate(sample, 1):
         m, ref, dbn = r["meta"], r["output"], r["meta"]["db"]
         t0 = time.time()
         gen = ""
+        # Prompt 'tuned': quello breve dell'addestramento, gia' nel file. Prompt 'compact': lo costruisce il backend (regole + schema + esempi RAG).
         prompt = r["instruction"]
         if a.prompt == "compact":
             nl = re.search(r'RICHIESTA: "(.*)"', r["instruction"]).group(1)
             prompt = requests.post(f"{a.backend}/api/eval/build_prompt", params={
                 "database_name": dbn, "nl_query": nl, "mode": "compact"}, timeout=120).json()["prompt"]
+        # Generazione con Ollama: temperatura 0 (risultato ripetibile); contesto 4096 token per il prompt breve, 8192 per quello compatto.
         try:
             g = requests.post(f"{a.ollama}/api/generate", json={
                 "model": a.model, "prompt": prompt, "stream": False,
@@ -85,9 +99,11 @@ def main():
         except Exception as ex:
             esito, det = "ERRORE_MODELLO", str(ex)[:150]
         else:
+            # Le query con SAVE AS creano collezioni: si cancellano prima dell'esecuzione, cosi' un esempio non influenza il successivo.
             if mongo is not None:
                 for coll in re.findall(r"SAVE AS\s+(\w+)@", gen):
                     mongo[dbn].drop_collection(coll)
+            # Esecuzione della query generata tramite il backend, e confronto con il numero atteso di risultati.
             try:
                 j = requests.post(f"{a.backend}/api/execute", json={"jcoql_query": gen, "database_name": dbn,
                                   "timeout_seconds": a.timeout}, timeout=a.timeout + 30).json()
@@ -99,6 +115,7 @@ def main():
                 else:
                     n = j.get("count", len(j.get("results") or []))
                     esito, det = ("ESATTO", f"{n} risultati") if n == m["expected"] else ("DIVERSO", f"attesi {m['expected']}, ottenuti {n}")
+        # 'identica' = query uguale al riferimento a meno di spazi: metrica piu' severa dell'esecuzione.
         same = norm(gen) == norm(ref)
         tally[m["family"]][esito] += 1
         tally[m["family"]]["identica"] += same
@@ -106,10 +123,12 @@ def main():
                         richiesta=m.get("nl_variant", m["nl"]), generata=gen, riferimento=ref, secondi=round(time.time() - t0, 1)))
         print(f"[{k}/{len(sample)}] {m['family']:16} {esito:14} {'=' if same else ' '} {det[:60]}")
 
+    # Nome del CSV di uscita, se non indicato con --out (BOM per aprirlo in Excel con le lettere accentate corrette).
     suffix = "" if a.prompt == "tuned" else f"_{a.prompt}"
     out = a.out or f"eval_{re.sub(r'[^A-Za-z0-9]+', '_', a.model)}{suffix}.csv"
     with open(out, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=list(res[0].keys())); w.writeheader(); w.writerows(res)
+    # Riepilogo per famiglia: esatti per esecuzione / query identiche al riferimento / totale.
     tot = collections.Counter()
     print(f"\nRIEPILOGO {a.model}  (esatti per esecuzione / query identica al riferimento / totale)")
     for fam, c in sorted(tally.items()):

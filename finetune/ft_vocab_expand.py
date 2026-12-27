@@ -9,18 +9,33 @@ Uso (dalla cartella finetune, con la chiave in .env come per il backend):
     ..\\venv\\Scripts\\python.exe .\\ft_vocab_expand.py --domains 8 --rounds 3
     ..\\venv\\Scripts\\python.exe .\\ft_vocab_expand.py --selftest      # controlla solo il validatore, senza Gemini
 """
+# COME FUNZIONA, IN BREVE:
+#   1. si chiede a Gemini di inventare domini nuovi nel formato di ft_vocab.json (make_prompt, call_gemini);
+#   2. ogni entita' ricevuta viene prima RIPARATA nei difetti banali (repair_entity) e poi VALIDATA in modo rigido
+#      (validate_domain -> validate_entity -> validate_field): chi non passa viene scartato con il motivo;
+#   3. le voci accettate si uniscono a ft_vocab_extra.json (merge_extra), senza ricopiare i domini gia' presenti.
+#   Con --enrich si aggiungono 2-3 campi (nulli, enum, oggetti annidati) alle entita' gia' accettate (enrich_all).
+#
+# FORMATO DI UN CAMPO: [nome_en, etichetta_italiana, tipo, extra]. Tipi: num (extra = [min, max, 'int'|'float']),
+# enum / text / null (extra = lista di 2-8 valori), bool (extra = None), arr_scalar (3-8 valori),
+# obj / arr_obj (extra = 2-3 sottocampi scalari, un solo livello di annidamento).
 import argparse, json, os, re, sys, time
 
+# Cartella di questo script e file del vocabolario: BASE (scritto a mano, ft_vocab.json) ed EXTRA (generato qui).
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.join(HERE, "ft_vocab.json")
 EXTRA = os.path.join(HERE, "ft_vocab_extra.json")
+# Tipi di campo semplici (ammessi anche come sottocampi di oggetti e array di oggetti).
 SCALAR = ("num", "enum", "text", "null", "bool")
+# Nome tecnico valido: minuscolo, inizia con una lettera, solo lettere, cifre e underscore (2-31 caratteri).
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
 # domini tenuti fuori: sono quelli dei database di prova (e-commerce) e dei dataset reali di test
 BANNED = ("product", "order", "user", "movie", "film", "restaurant", "listing", "airbnb", "comment", "theater")
+# Caratteri vietati nei valori e nelle etichette: apici, punto e virgola, parentesi... romperebbero le query J-CO-QL+ generate.
 BAD_CHARS = re.compile(r"""['"\;{}\[\]]""")
 
 
+# Un valore (testo) e' accettabile se e' una stringa non vuota, al massimo 24 caratteri e senza caratteri vietati.
 def _ok_value(v):
     return isinstance(v, str) and 0 < len(v) <= 24 and not BAD_CHARS.search(v)
 
@@ -55,6 +70,7 @@ def _repair_field(f, nested=False):
     return [name, it, kind, extra]
 
 
+# Ripara un'entita': plurale italiano pulito (niente underscore, minuscolo) e riparazione di ogni campo.
 def repair_entity(e):
     if not isinstance(e, dict):
         return e
@@ -66,6 +82,8 @@ def repair_entity(e):
     return e
 
 
+# Validatore di UN campo: torna None se va bene, altrimenti il motivo del rifiuto. Controlla nome, etichetta e 'extra' secondo il tipo
+# (per gli oggetti anche i sottocampi, una volta sola: allow_nested=False impedisce un secondo livello).
 def validate_field(f, allow_nested=True):
     if not (isinstance(f, list) and len(f) == 4):
         return "campo non e' una lista di 4 elementi"
@@ -105,6 +123,8 @@ def validate_field(f, allow_nested=True):
     return None
 
 
+# Validatore di un'entita' (collezione): chiavi obbligatorie, nomi validi, non vietata ne' duplicata, 5-10 campi senza
+# nomi o etichette ripetute e senza '_id', e almeno un campo num, uno enum/text e uno bool/null.
 def validate_entity(e, taken_names):
     if not isinstance(e, dict):
         return "entita' non e' un oggetto"
@@ -137,6 +157,7 @@ def validate_entity(e, taken_names):
     return None
 
 
+# Validatore di un dominio: 2 o 3 entita', ciascuna valida e con nomi non gia' usati ('taken').
 def validate_domain(name, ents, taken):
     if not (isinstance(name, str) and NAME_RE.match(name)):
         return f"nome dominio non valido: {name!r}"
@@ -151,6 +172,7 @@ def validate_domain(name, ents, taken):
     return None
 
 
+# Carica il vocabolario completo (base + extra): serve a non ripetere domini gia' presenti.
 def load_vocab():
     out = {}
     for p in (BASE, EXTRA):
@@ -159,6 +181,7 @@ def load_vocab():
     return out
 
 
+# Esempio di entita' ben formata, mostrato a Gemini nel prompt perche' ne imiti il FORMATO (non il contenuto).
 EXAMPLE = {"en": "member", "plural_en": "members", "it": "iscritti", "fields": [
     ["name", "nome", "text", ["Anna", "Luca", "Marta", "Paolo"]],
     ["age", "età", "num", [14, 85, "int"]],
@@ -170,6 +193,8 @@ EXAMPLE = {"en": "member", "plural_en": "members", "it": "iscritti", "fields": [
     ["loans", "prestiti", "arr_obj", [["title", "titolo", "text", ["Il faro", "Mare nero", "Terra rossa"]], ["days", "giorni", "num", [1, 30, "int"]]]]]}
 
 
+# Prompt per Gemini: regole del formato, varieta' richiesta e elenco dei domini gia' presenti da non ripetere.
+# Il testo va mantenuto coerente con i validatori sotto: cio' che il prompt chiede, la validazione lo controlla.
 def make_prompt(n, existing):
     return f"""Genera {n} NUOVI domini per schemi di database di prova. Rispondi SOLO con JSON valido: un oggetto
 {{"<nome_dominio>": [ <entita'>, <entita'> ]}} con 2 o 3 entita' per dominio.
@@ -193,6 +218,7 @@ NON usare questi domini gia' presenti: {", ".join(sorted(existing))}.
 NON usare e-commerce (prodotti, ordini, utenti), film, ristoranti, alloggi in affitto, recensioni."""
 
 
+# Chiamata a Gemini con risposta forzata in JSON (chiave letta dal .env, come in ft_paraphrase.py).
 def call_gemini(prompt, temperature=0.9):
     try:
         from dotenv import load_dotenv
@@ -206,6 +232,7 @@ def call_gemini(prompt, temperature=0.9):
     return m.generate_content(prompt).text
 
 
+# Unisce i nuovi domini a quelli gia' in ft_vocab_extra.json e riscrive il file; torna il numero totale di domini.
 def merge_extra(new_domains):
     cur = json.load(open(EXTRA, encoding="utf-8"))["domains"] if os.path.exists(EXTRA) else {}
     cur.update(new_domains)
@@ -215,6 +242,8 @@ def merge_extra(new_domains):
 
 
 # ----------------------------------------------------------------------------- arricchimento
+# Arricchimento: chiede a Gemini 2-3 campi in piu' per entita', dando la priorita' ai tipi che mancano
+# (null, enum, oggetti annidati), cosi' gli schemi sintetici sono piu' vari.
 def make_enrich_prompt(batch):
     items = []
     for e in batch:
@@ -247,6 +276,7 @@ def apply_enrichment(e, new_fields, max_fields=10):
     return added
 
 
+# Arricchisce le entita' di ft_vocab_extra.json a blocchi (con --all anche quelle gia' con 8+ campi) e salva dopo ogni blocco.
 def enrich_all(batch_size, pause, only_short):
     cur = json.load(open(EXTRA, encoding="utf-8"))["domains"]
     ents = [e for v in cur.values() for e in v]
@@ -268,6 +298,7 @@ def enrich_all(batch_size, pause, only_short):
     print(f"aggiunti {tot} campi in totale")
 
 
+# Prova del validatore SENZA Gemini: tutti i domini scritti a mano devono passare, e alcuni casi sbagliati noti devono essere rifiutati.
 def selftest():
     base = json.load(open(BASE, encoding="utf-8"))["domains"]
     bad = 0
@@ -286,6 +317,8 @@ def selftest():
     return bad
 
 
+# Opzioni: --domains e --rounds (quanti domini per chiamata e quante chiamate), --pause tra le chiamate,
+# --selftest, --enrich (arricchimento), --batch e --all (per --enrich).
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--domains", type=int, default=8, help="domini richiesti per chiamata")
@@ -301,6 +334,8 @@ def main():
         return
     if a.selftest:
         sys.exit(1 if selftest() else 0)
+    # Ogni giro: si ricarica il vocabolario (per non ripetere domini), si chiede a Gemini, si ripara e si valida,
+    # si unisce solo cio' che e' valido. Un errore della chiamata non ferma gli altri giri.
     for r in range(1, a.rounds + 1):
         vocab = load_vocab()
         taken = {x for ents in vocab.values() for e in ents for x in (e["en"], e["plural_en"])}
@@ -310,6 +345,7 @@ def main():
             print(f"giro {r}: errore {ex!r}"); time.sleep(a.pause); continue
         ok, ko = {}, 0
         for dname, ents in (data.items() if isinstance(data, dict) else []):
+            # Un dominio gia' esistente (o gia' accettato in questo giro) si ignora.
             if dname in vocab or dname in ok:
                 ko += 1; continue
             ents = [repair_entity(e) for e in ents] if isinstance(ents, list) else ents
@@ -318,6 +354,7 @@ def main():
                 ko += 1; print(f"   scartato {dname}: {err}"); continue
             ok[dname] = ents
             taken.update(x for e in ents for x in (e["en"], e["plural_en"]))
+        # Salva le voci accettate; se non ce ne sono torna il conteggio dei domini extra gia' presenti.
         tot = merge_extra(ok) if ok else len(json.load(open(EXTRA))["domains"]) if os.path.exists(EXTRA) else 0
         print(f"giro {r}/{a.rounds}: accettati {len(ok)}, scartati {ko}; domini extra totali {tot}")
         time.sleep(a.pause)
