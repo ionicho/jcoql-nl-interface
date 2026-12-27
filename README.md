@@ -18,7 +18,7 @@ design choices, the fine-tuning and the evaluation reported in the sections belo
 | File | Content |
 |---|---|
 | [`thesis/Tesi.pdf`](thesis/Tesi.pdf) | Full text of the thesis (in English) |
-| [`thesis/Presentazione_Tesi.pptx`](thesis/Presentazione_Tesi.pptx) | Slides used for the defence |
+| [`thesis/Presentazione_Tesi.pdf`](thesis/Presentazione_Tesi.pdf) | Slides used for the defence |
 
 ---
 
