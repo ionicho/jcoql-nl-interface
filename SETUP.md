@@ -50,12 +50,13 @@ cp .env.example .env
 Open `.env` and set at least `GEMINI_API_KEY` (needed even if you plan to use
 only the local models: some code paths require it at start-up anyway).
 The other variables (`ACTIVE_LLM`, `ACTIVE_PARSER`, `ACTIVE_EXECUTOR`,
-`LOCAL_PROMPT_MODE`, `JCOQL_DEBUG`) have a sensible default and you do not need to touch them for a first start:
+`LOCAL_PROMPT_MODE`, `LLAMA_MODEL`, `JCOQL_DEBUG`) have a sensible default and you do not need to touch them for a first start:
 
 - `ACTIVE_LLM` — default `gemini`. Can also be changed at runtime from the UI, not only from here.
 - `ACTIVE_PARSER` — default `antlr3_official`. **There is no way to change it at runtime**, only here + restart.
 - `ACTIVE_EXECUTOR` — default `jco_framework`. **It is the only one used and tested in this project** — `python_translator` also exists (direct translation without the Java engine, coverage limited to `GET COLLECTION`+simple `FILTER`), but it is not the one the examples/tests of this repository are based on. Do not change it unless you are running a specific experiment.
 - `LOCAL_PROMPT_MODE` — default `compact`. Prompt mode for the local models (`compact`, `full` or `tuned`); it can also be changed at runtime from the UI (Mode selector: Standard = `compact`, or Tuned) or with `POST /api/set_local_prompt_mode?mode=compact|full|tuned`. A restart of the backend brings it back to the value set here.
+- `LLAMA_MODEL` — default `llama3.1:8b-instruct-q4_K_M`. Model used by the Ollama mode; change it only to try another Ollama model.
 - `LLAMACPP_URL` — only for the tuned mode, and only if `llama-server` is not on the default `http://127.0.0.1:8081` (see step 8).
 
 ---

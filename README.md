@@ -6,6 +6,20 @@ A Natural Language → J-CO-QL+ translation system with RAG (Retrieval-Augmented
 **Master's Thesis** - Nicholas Iotti
 **Supervisors:** Prof. Giuseppe Psaila, Prof. Paolo Fosci
 
+**Thesis:** *From Natural Language to Structured Queries Using the RAG Approach: the Case of J-CO-QL+ on JSON Stores* — the full text and the slides of the defence are in the folder [`thesis/`](thesis/) (see "Thesis" below).
+
+---
+
+## Thesis
+
+This repository is the software developed for the master's thesis. The thesis explains the
+design choices, the fine-tuning and the evaluation reported in the sections below.
+
+| File | Content |
+|---|---|
+| [`thesis/Tesi.pdf`](thesis/Tesi.pdf) | Full text of the thesis (in English) |
+| [`thesis/Presentazione_Tesi.pptx`](thesis/Presentazione_Tesi.pptx) | Slides used for the defence |
+
 ---
 
 ## Goal
@@ -393,6 +407,19 @@ models (`*.gguf`, `finetune/soup/output*/`) are excluded because of their size (
 the paths of `llama-server` and of the adapter are set at the top of
 `start_llama_server_v4.ps1`.
 
+**Paths to check on a different computer**: the PowerShell scripts in `finetune/soup/` look
+for the llama.cpp tools in these places, and each path is a variable at the top of the script:
+
+| Tool | Default path | Used by |
+|---|---|---|
+| llama.cpp conversion scripts (`convert_hf_to_gguf.py`, `convert_lora_to_gguf.py`) | `%USERPROFILE%\.soup\llama.cpp` (the folder created by Soup) | `ft_after*.ps1`, `ft_lora_gguf*.ps1` |
+| `llama-quantize.exe` | `C:\llama-bin` | `ft_q8.ps1` |
+| `llama-server.exe` (CUDA build) | `C:\llama-cuda` | `start_llama_server*.ps1` |
+
+The first path follows the user profile of the current user; the other two are the folders
+where llama.cpp was unpacked on the computer of the project, and must be changed if llama.cpp
+is somewhere else.
+
 ---
 
 ## Scalability on large collections
@@ -604,6 +631,8 @@ jcoql-nl-interface/
 │   ├── ft_*.py                     # Training data: generation, rewriting, translation, checks
 │   └── soup/                       # Training configurations (soup*.yaml), conversion and
 │                                   # start scripts (*.ps1), evaluation (ft_eval*.py, eval_*.csv)
+│
+├── thesis/                         # Thesis (PDF) and slides of the defence
 │
 ├── tests/                          # Test scripts (see "Test Scripts")
 │   └── results/                    # Results of the tests (CSV); v4/ = fine-tuned model
